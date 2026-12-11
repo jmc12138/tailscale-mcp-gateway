@@ -1,0 +1,13 @@
+{
+  "directory": "C:\\path\\to\\shared-workspace",
+  "server": "filesystem",
+  "readonly": false,
+  "port": 8000,
+  "oauth": true,
+  "oauthPort": 8100,
+  "tunnel": "none",
+  "namedHostname": "mcp.example.com",
+  "sessionTimeoutMs": 300000,
+  "logLevel": "none",
+  "token": "REPLACE_WITH_OUTPUT_OF_npm_run_token"
+}

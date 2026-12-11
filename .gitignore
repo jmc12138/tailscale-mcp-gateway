@@ -1,0 +1,34 @@
+# Dependencies
+node_modules/
+
+# Secrets & local runtime configs (NEVER commit real tokens or tunnel credentials)
+**/config.json
+!**/config.example.json
+mcp_config.json
+.env
+.env.*
+
+# Cloudflare Tunnel credentials, private certs & local ingress config
+tunnel/cloudflared/*.json
+tunnel/cloudflared/*.pem
+tunnel/cloudflared/config.yml
+server/cloudflared/*.json
+server/cloudflared/*.pem
+server/cloudflared/config.yml
+
+# Binaries (download cloudflared.exe locally instead of committing to git)
+**/bin/*.exe
+**/bin/cloudflared
+
+# Runtime state, PIDs & logs
+**/runtime/
+**/*.log
+**/*.log.old
+**/*.bak
+**/*.tmp
+
+# OS / Editor artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

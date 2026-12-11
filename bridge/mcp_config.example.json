@@ -1,0 +1,19 @@
+{
+  "mcpServers": {
+    "remote-pc": {
+      "command": "node",
+      "args": [
+        "C:\\path\\to\\tailscale-mcp-gateway\\bridge\\bridge.mjs"
+      ],
+      "env": {
+        "MCP_URL": "https://your-host.your-tailnet.ts.net/mcp",
+        "MCP_AUTH_HEADER": "Bearer REPLACE_WITH_YOUR_TOKEN",
+        "MCP_IP_FAMILY": "4",
+        "MCP_MAX_CONCURRENCY": "8",
+        "MCP_UI_CACHE_TTL_MS": "1800000",
+        "MCP_META_CACHE_TTL_MS": "300000",
+        "MCP_REQUEST_TIMEOUT_MS": "95000"
+      }
+    }
+  }
+}

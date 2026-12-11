@@ -1,0 +1,34 @@
+{
+  "name": "tailscale-mcp-gateway",
+  "version": "1.0.0",
+  "description": "Low-latency remote MCP gateway, concurrent caching stdio bridge, and resilient Cloudflare tunnel relay over Tailscale.",
+  "private": false,
+  "license": "MIT",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "tailscale",
+    "cloudflare-tunnel",
+    "oauth2",
+    "supergateway",
+    "stdio-bridge",
+    "antigravity",
+    "claude"
+  ],
+  "scripts": {
+    "token": "node scripts/generate-token.mjs",
+    "server:start": "node server/mcp-share.js start",
+    "server:stop": "node server/mcp-share.js stop",
+    "server:restart": "node server/mcp-share.js restart",
+    "server:status": "node server/mcp-share.js status",
+    "server:test": "node server/mcp-share.js test",
+    "tunnel:start": "node tunnel/mcp-tunnel.js start",
+    "tunnel:stop": "node tunnel/mcp-tunnel.js stop",
+    "tunnel:restart": "node tunnel/mcp-tunnel.js restart",
+    "tunnel:status": "node tunnel/mcp-tunnel.js status",
+    "check:syntax": "node --check bridge/bridge.mjs && node --check server/mcp-share.js && node --check server/src/paths.js && node --check server/src/supervisor.js && node --check server/src/oauth.js && node --check server/src/test-oauth.js && node --check tunnel/mcp-tunnel.js && node --check scripts/generate-token.mjs"
+  }
+}

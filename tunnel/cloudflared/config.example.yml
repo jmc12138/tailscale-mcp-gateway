@@ -1,0 +1,17 @@
+# 复制为 config.yml 并替换为你的真实 Cloudflare Tunnel ID、域名、Tailscale 主机名与本地绝对路径
+tunnel: REPLACE_WITH_YOUR_TUNNEL_UUID
+credentials-file: C:\path\to\tailscale-mcp-gateway\tunnel\cloudflared\REPLACE_WITH_YOUR_TUNNEL_UUID.json
+protocol: http2
+edge-ip-version: "4"
+ingress:
+  - hostname: mcp.example.com
+    service: https://your-host.your-tailnet.ts.net
+    originRequest:
+      originServerName: your-host.your-tailnet.ts.net
+      httpHostHeader: your-host.your-tailnet.ts.net
+      # Windows 上需通过 scripts/export-ca-bundle.ps1 导出根证书以严格校验 Tailscale Serve 的 Let's Encrypt 证书
+      caPool: C:\path\to\tailscale-mcp-gateway\tunnel\cloudflared\ca-bundle.pem
+      noHappyEyeballs: true
+      keepAliveConnections: 10
+      keepAliveTimeout: 90s
+  - service: http_status:404
