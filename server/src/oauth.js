@@ -1,6 +1,6 @@
 'use strict';
 
-// OAuth 2.1 适配层（RFC 7591 DCR + PKCE S256 + RFC 8414/9728 发现）+ /mcp 流式 gzip 反向代理
+// OAuth 2.1 适配层（RFC 7591 DCR + PKCE S256 + RFC 8414/9728 发现）+ /mcp 流式 gzip 反向代理 + 透明会话续命
 const http = require('http');
 const crypto = require('crypto');
 const zlib = require('zlib');
@@ -28,15 +28,24 @@ const AUTH_WINDOW_MS = 5 * 60 * 1000;
 const AUTH_MAX_FAILURES = 10;
 const SSE_IDLE_KA_MS = 20000;
 
+// 轻量虚拟会话映射（不持有子进程，仅保留极小元数据用于 404 时无感重建底层会话）
+const MAX_SESSIONS = 500;
+const SESSION_MAP_TTL_MS = 24 * 60 * 60 * 1000;
+const MAX_REPLAY_BODY_BYTES = 4 * 1024 * 1024;
+const MAX_SAVED_INIT_BYTES = 16 * 1024;
+const REHYDRATE_TIMEOUT_MS = 15000;
+
 const clients = new Map();
 const codes = new Map();
 const authFails = new Map();
+const sessionMap = new Map(); // clientSid -> { upstreamSid, initBody, protocolVersion, lastUsedAt }
+const rehydrating = new Map(); // clientSid -> Promise<string>
 
 const upstreamAgent = new http.Agent({
   keepAlive: true,
   keepAliveMsecs: 15000,
-  maxSockets: 16,
-  maxFreeSockets: 4
+  maxSockets: 24,
+  maxFreeSockets: 6
 });
 
 setInterval(() => {
@@ -44,6 +53,7 @@ setInterval(() => {
   for (const [k, v] of codes) if (v.expires < now) codes.delete(k);
   for (const [k, v] of clients) if (now - v.createdAt > CLIENT_TTL_MS) clients.delete(k);
   for (const [k, v] of authFails) if (v.resetAt < now) authFails.delete(k);
+  for (const [k, v] of sessionMap) if (now - v.lastUsedAt > SESSION_MAP_TTL_MS) sessionMap.delete(k);
 }, 60000).unref();
 
 const log = (msg) => console.log(`[oauth] ${new Date().toISOString()} ${msg}`);
@@ -65,6 +75,18 @@ function clientIp(req) {
 function tokenMatches(input) {
   const digest = crypto.createHash('sha256').update(String(input || ''), 'utf8').digest();
   return crypto.timingSafeEqual(digest, MASTER_HASH);
+}
+
+function hasValidAuth(req) {
+  const auth = String(req.headers['authorization'] || '');
+  if (/^bearer\s+/i.test(auth)) {
+    return tokenMatches(auth.replace(/^bearer\s+/i, '').trim());
+  }
+  const apiKey = req.headers['x-api-key'];
+  if (typeof apiKey === 'string' && apiKey.trim()) {
+    return tokenMatches(apiKey.trim());
+  }
+  return false;
 }
 
 function isAllowedRedirectUri(uri) {
@@ -153,163 +175,510 @@ function recordAuthFailure(ip) {
   }
 }
 
-function proxyToGateway(req, res, pathname) {
-  const rawAE = String(req.headers['accept-encoding'] || '');
-  const acceptGzip = /\bgzip\b/i.test(rawAE) && !/\bgzip\s*;\s*q=0(?:\.0+)?\b/i.test(rawAE);
-  const upstreamHeaders = { ...req.headers, host: `127.0.0.1:${TARGET_PORT}` };
-  delete upstreamHeaders['accept-encoding'];
+function putSession(clientSid, entry) {
+  if (!clientSid) return;
+  if (sessionMap.has(clientSid)) {
+    sessionMap.delete(clientSid);
+  } else if (sessionMap.size >= MAX_SESSIONS) {
+    const oldest = sessionMap.keys().next().value;
+    if (oldest) sessionMap.delete(oldest);
+  }
+  sessionMap.set(clientSid, entry);
+}
 
-  const proxy = http.request({
-    host: '127.0.0.1',
-    port: TARGET_PORT,
-    path: req.url,
-    method: req.method,
-    agent: upstreamAgent,
-    headers: upstreamHeaders
-  }, (pr) => {
-    const contentType = String(pr.headers['content-type'] || '').toLowerCase();
-    const isSSE = contentType.includes('text/event-stream');
-    const compressible =
-      isSSE || contentType.includes('application/json') || contentType.startsWith('text/');
-    const useGzip =
-      acceptGzip &&
-      req.method !== 'HEAD' &&
-      pr.statusCode === 200 &&
-      !pr.headers['content-encoding'] &&
-      compressible;
-
-    const outHeaders = { ...pr.headers };
-    if (useGzip) {
-      delete outHeaders['content-length'];
-      delete outHeaders['transfer-encoding'];
-      outHeaders['content-encoding'] = 'gzip';
-      const existingVary = String(outHeaders['vary'] || '');
-      if (!/\baccept-encoding\b/i.test(existingVary)) {
-        outHeaders['vary'] = existingVary ? `${existingVary}, Accept-Encoding` : 'Accept-Encoding';
-      }
-    }
-
-    res.writeHead(pr.statusCode, outHeaders);
-
-    let kaTimer = null;
-    let hasData = false;
-    let atEventBoundary = true;
-    let tail = '';
-    let finished = false;
-    let gz = null;
-
-    const stopKa = () => {
-      if (kaTimer) {
-        clearTimeout(kaTimer);
-        kaTimer = null;
-      }
+function parseInitMeta(bodyBuf, reqHeaders) {
+  if (!bodyBuf || bodyBuf.length === 0 || bodyBuf.length > MAX_SAVED_INIT_BYTES) return null;
+  if (reqHeaders['content-encoding']) return null;
+  try {
+    const raw = bodyBuf.toString('utf8');
+    const parsed = JSON.parse(raw);
+    const items = Array.isArray(parsed) ? parsed : [parsed];
+    const initMsg = items.find((m) => m && typeof m === 'object' && m.method === 'initialize');
+    if (!initMsg) return null;
+    const protocolVersion =
+      (initMsg.params && typeof initMsg.params.protocolVersion === 'string' && initMsg.params.protocolVersion.trim()) ||
+      String(reqHeaders['mcp-protocol-version'] || '').trim() ||
+      '2025-03-26';
+    return {
+      initBody: JSON.stringify(initMsg),
+      protocolVersion
     };
+  } catch {
+    return null;
+  }
+}
 
-    const endDownstream = (aborted = false) => {
-      if (finished) return;
-      finished = true;
-      stopKa();
-      if (gz) {
-        if (aborted || res.destroyed) {
-          try { gz.destroy(); } catch {}
-          if (!res.writableEnded && !res.destroyed) {
-            try { res.end(); } catch {}
-          }
-        } else {
-          try { gz.end(); } catch {}
+function internalGatewayPost(pathname, headers, bodyBuf) {
+  return new Promise((resolve, reject) => {
+    const reqHeaders = {
+      ...headers,
+      host: `127.0.0.1:${TARGET_PORT}`,
+      'content-length': String(bodyBuf.length)
+    };
+    const r = http.request({
+      host: '127.0.0.1',
+      port: TARGET_PORT,
+      path: pathname,
+      method: 'POST',
+      agent: upstreamAgent,
+      headers: reqHeaders,
+      timeout: REHYDRATE_TIMEOUT_MS
+    }, (pr) => {
+      const chunks = [];
+      let total = 0;
+      pr.on('data', (c) => {
+        if (total < 16384) {
+          chunks.push(c);
+          total += c.length;
         }
-      } else if (!res.writableEnded && !res.destroyed) {
-        try { res.end(); } catch {}
-      }
-    };
+      });
+      pr.on('end', () => {
+        resolve({
+          statusCode: pr.statusCode || 0,
+          headers: pr.headers,
+          body: Buffer.concat(chunks).toString('utf8')
+        });
+      });
+      pr.on('error', reject);
+    });
+    r.on('socket', (socket) => {
+      try { socket.setNoDelay(true); } catch {}
+    });
+    r.on('timeout', () => r.destroy(new Error('Rehydrate upstream timeout')));
+    r.on('error', reject);
+    r.end(bodyBuf);
+  });
+}
 
-    if (useGzip) {
-      gz = zlib.createGzip({ level: 6 });
-      gz.on('error', () => endDownstream(true));
-      gz.pipe(res);
-    }
+async function rehydrateSession(clientSid, staleUpstreamSid, reqHeaders, pathname) {
+  const existing = sessionMap.get(clientSid);
+  if (existing && existing.upstreamSid && existing.upstreamSid !== staleUpstreamSid) {
+    existing.lastUsedAt = Date.now();
+    putSession(clientSid, existing);
+    return existing.upstreamSid;
+  }
+  if (rehydrating.has(clientSid)) {
+    return rehydrating.get(clientSid);
+  }
 
-    const writeDownstream = (chunk, flush = false) => {
-      if (finished || res.writableEnded || res.destroyed) return;
+  const task = (async () => {
+    const rec = sessionMap.get(clientSid);
+    let protocolVersion =
+      (rec && rec.protocolVersion) ||
+      String(reqHeaders['mcp-protocol-version'] || '').trim() ||
+      '2025-03-26';
+    let initBody = rec && rec.initBody;
+    if (!initBody) {
+      initBody = JSON.stringify({
+        jsonrpc: '2.0',
+        id: 'rehydrate-' + crypto.randomBytes(4).toString('hex'),
+        method: 'initialize',
+        params: {
+          protocolVersion,
+          capabilities: {},
+          clientInfo: { name: 'mcp-share-rehydrate', version: '1.0.0' }
+        }
+      });
+    } else {
       try {
-        if (gz) {
-          gz.write(chunk);
-          if (flush) gz.flush(zlib.constants.Z_SYNC_FLUSH);
-        } else {
-          res.write(chunk);
+        const parsed = JSON.parse(initBody);
+        if (parsed && parsed.params && typeof parsed.params.protocolVersion === 'string') {
+          protocolVersion = parsed.params.protocolVersion;
         }
       } catch {}
+    }
+
+    const mcpPath = pathname || '/mcp';
+    const initRes = await internalGatewayPost(
+      mcpPath,
+      {
+        'content-type': 'application/json',
+        'accept': 'application/json, text/event-stream',
+        'authorization': `Bearer ${MASTER}`
+      },
+      Buffer.from(initBody, 'utf8')
+    );
+
+    const newUpstreamSid = String(initRes.headers['mcp-session-id'] || '').trim();
+    if (initRes.statusCode !== 200 || !newUpstreamSid) {
+      throw new Error(`initialize returned HTTP ${initRes.statusCode}`);
+    }
+
+    const notifBuf = Buffer.from(
+      JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
+      'utf8'
+    );
+    const notifRes = await internalGatewayPost(
+      mcpPath,
+      {
+        'content-type': 'application/json',
+        'accept': 'application/json, text/event-stream',
+        'authorization': `Bearer ${MASTER}`,
+        'mcp-session-id': newUpstreamSid,
+        'mcp-protocol-version': protocolVersion
+      },
+      notifBuf
+    );
+    if (notifRes.statusCode < 200 || notifRes.statusCode >= 300) {
+      throw new Error(`notifications/initialized returned HTTP ${notifRes.statusCode}`);
+    }
+
+    putSession(clientSid, {
+      upstreamSid: newUpstreamSid,
+      initBody,
+      protocolVersion,
+      lastUsedAt: Date.now()
+    });
+    log(`会话无感续命成功: client=${clientSid.slice(0, 8)}... -> upstream=${newUpstreamSid.slice(0, 8)}...`);
+    return newUpstreamSid;
+  })().finally(() => {
+    rehydrating.delete(clientSid);
+  });
+
+  rehydrating.set(clientSid, task);
+  return task;
+}
+
+function readReplayableBody(req, maxBytes) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    let settled = false;
+
+    const cleanup = () => {
+      req.removeListener('data', onData);
+      req.removeListener('end', onEnd);
+      req.removeListener('error', onError);
+      req.removeListener('aborted', onAborted);
     };
 
-    const scheduleKa = () => {
-      if (!isSSE || finished) return;
-      stopKa();
-      kaTimer = setTimeout(() => {
-        if (finished || res.writableEnded || res.destroyed) return;
-        if (!hasData || atEventBoundary) {
-          writeDownstream(': ka\n\n', true);
+    const onData = (chunk) => {
+      total += chunk.length;
+      if (total > maxBytes) {
+        // 超出重放缓冲上限：暂停流并退回纯流式透传（避免切换瞬间丢字节）
+        req.pause();
+        chunks.push(chunk);
+        cleanup();
+        settled = true;
+        resolve({ buffered: false, headChunks: chunks });
+        return;
+      }
+      chunks.push(chunk);
+    };
+
+    const onEnd = () => {
+      if (settled) return;
+      cleanup();
+      settled = true;
+      resolve({ buffered: true, bodyBuf: Buffer.concat(chunks) });
+    };
+
+    const onError = (err) => {
+      if (settled) return;
+      cleanup();
+      settled = true;
+      reject(err);
+    };
+
+    const onAborted = () => {
+      if (settled) return;
+      cleanup();
+      settled = true;
+      const err = new Error('Client aborted request');
+      err.aborted = true;
+      reject(err);
+    };
+
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('error', onError);
+    req.on('aborted', onAborted);
+  });
+}
+
+function pipeUpstreamResponse(req, res, pathname, proxy, pr, clientSid, initMeta) {
+  const rawAE = String(req.headers['accept-encoding'] || '');
+  const acceptGzip = /\bgzip\b/i.test(rawAE) && !/\bgzip\s*;\s*q=0(?:\.0+)?\b/i.test(rawAE);
+
+  const contentType = String(pr.headers['content-type'] || '').toLowerCase();
+  const isSSE = contentType.includes('text/event-stream');
+  const compressible =
+    isSSE || contentType.includes('application/json') || contentType.startsWith('text/');
+  const useGzip =
+    acceptGzip &&
+    req.method !== 'HEAD' &&
+    pr.statusCode === 200 &&
+    !pr.headers['content-encoding'] &&
+    compressible;
+
+  const outHeaders = { ...pr.headers };
+
+  // 记录新 initialize 会话；若是映射后的虚拟会话，始终对外保持原 clientSid
+  const upstreamRespSid = String(pr.headers['mcp-session-id'] || '').trim();
+  if (initMeta && pr.statusCode === 200 && upstreamRespSid && !clientSid) {
+    putSession(upstreamRespSid, {
+      upstreamSid: upstreamRespSid,
+      initBody: initMeta.initBody,
+      protocolVersion: initMeta.protocolVersion,
+      lastUsedAt: Date.now()
+    });
+  } else if (clientSid && outHeaders['mcp-session-id']) {
+    outHeaders['mcp-session-id'] = clientSid;
+  }
+
+  if (useGzip) {
+    delete outHeaders['content-length'];
+    delete outHeaders['transfer-encoding'];
+    outHeaders['content-encoding'] = 'gzip';
+    const existingVary = String(outHeaders['vary'] || '');
+    if (!/\baccept-encoding\b/i.test(existingVary)) {
+      outHeaders['vary'] = existingVary ? `${existingVary}, Accept-Encoding` : 'Accept-Encoding';
+    }
+  }
+
+  res.writeHead(pr.statusCode, outHeaders);
+
+  let kaTimer = null;
+  let hasData = false;
+  let atEventBoundary = true;
+  let tail = '';
+  let finished = false;
+  let gz = null;
+
+  const stopKa = () => {
+    if (kaTimer) {
+      clearTimeout(kaTimer);
+      kaTimer = null;
+    }
+  };
+
+  const endDownstream = (aborted = false) => {
+    if (finished) return;
+    finished = true;
+    stopKa();
+    if (gz) {
+      if (aborted || res.destroyed) {
+        try { gz.destroy(); } catch {}
+        if (!res.writableEnded && !res.destroyed) {
+          try { res.end(); } catch {}
         }
-        scheduleKa();
-      }, SSE_IDLE_KA_MS);
-    };
+      } else {
+        try { gz.end(); } catch {}
+      }
+    } else if (!res.writableEnded && !res.destroyed) {
+      try { res.end(); } catch {}
+    }
+  };
 
-    scheduleKa();
+  if (useGzip) {
+    gz = zlib.createGzip({ level: 6 });
+    gz.on('error', () => endDownstream(true));
+    gz.pipe(res);
+  }
 
-    pr.on('data', (chunk) => {
+  const writeDownstream = (chunk, flush = false) => {
+    if (finished || res.writableEnded || res.destroyed) return;
+    try {
+      if (gz) {
+        gz.write(chunk);
+        if (flush) gz.flush(zlib.constants.Z_SYNC_FLUSH);
+      } else {
+        res.write(chunk);
+      }
+    } catch {}
+  };
+
+  const scheduleKa = () => {
+    if (!isSSE || finished) return;
+    stopKa();
+    kaTimer = setTimeout(() => {
       if (finished || res.writableEnded || res.destroyed) return;
-      hasData = true;
-      if (isSSE) {
-        const str = Buffer.isBuffer(chunk)
-          ? chunk.subarray(Math.max(0, chunk.length - 8)).toString('utf8')
-          : String(chunk).slice(-8);
-        tail = (tail + str.slice(-4)).slice(-4);
-        atEventBoundary = tail.endsWith('\n\n') || tail.endsWith('\r\n\r\n');
-        scheduleKa();
+      if (!hasData || atEventBoundary) {
+        writeDownstream(': ka\n\n', true);
       }
-      writeDownstream(chunk, isSSE);
-    });
+      scheduleKa();
+    }, SSE_IDLE_KA_MS);
+  };
 
-    pr.on('end', () => endDownstream(false));
-    pr.on('error', (err) => {
+  scheduleKa();
+
+  pr.on('data', (chunk) => {
+    if (finished || res.writableEnded || res.destroyed) return;
+    hasData = true;
+    if (isSSE) {
+      const str = Buffer.isBuffer(chunk)
+        ? chunk.subarray(Math.max(0, chunk.length - 8)).toString('utf8')
+        : String(chunk).slice(-8);
+      tail = (tail + str.slice(-4)).slice(-4);
+      atEventBoundary = tail.endsWith('\n\n') || tail.endsWith('\r\n\r\n');
+      scheduleKa();
+    }
+    writeDownstream(chunk, isSSE);
+  });
+
+  pr.on('end', () => endDownstream(false));
+  pr.on('error', (err) => {
+    if (!finished) {
+      log(`Upstream response error (${req.method} ${pathname}): ${err.message}`);
+    }
+    endDownstream(true);
+  });
+  res.on('close', () => {
+    if (!res.writableFinished) {
       if (!finished) {
-        log(`Upstream response error (${req.method} ${pathname}): ${err.message}`);
+        finished = true;
+        stopKa();
       }
-      endDownstream(true);
-    });
-    res.on('close', () => {
-      if (!res.writableFinished) {
-        if (!finished) {
-          finished = true;
-          stopKa();
-        }
-        if (gz && !gz.destroyed) {
-          try { gz.destroy(); } catch {}
-        }
-        proxy.destroy();
+      if (gz && !gz.destroyed) {
+        try { gz.destroy(); } catch {}
       }
-    });
-  });
-
-  proxy.on('socket', (socket) => {
-    try { socket.setNoDelay(true); } catch {}
-  });
-
-  proxy.on('error', (err) => {
-    if (!res.destroyed) {
-      if (!res.headersSent) {
-        log(`Upstream request error (${req.method} ${pathname}): ${err.message}`);
-        res.writeHead(502, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'bad_gateway' }));
-      } else if (!res.writableEnded) {
-        log(`Upstream mid-stream error (${req.method} ${pathname}): ${err.message}`);
-        try { res.destroy(); } catch {}
-      }
+      proxy.destroy();
     }
   });
+}
 
-  req.on('aborted', () => proxy.destroy());
-  req.on('error', () => proxy.destroy());
-  req.pipe(proxy);
+async function proxyToGateway(req, res, pathname) {
+  const clientSid = String(req.headers['mcp-session-id'] || '').trim();
+  const isMcpPath = pathname === '/mcp';
+  const method = (req.method || 'GET').toUpperCase();
+
+  let mappedUpstreamSid = clientSid;
+  if (isMcpPath && clientSid) {
+    const rec = sessionMap.get(clientSid);
+    if (rec && rec.upstreamSid) {
+      rec.lastUsedAt = Date.now();
+      putSession(clientSid, rec);
+      mappedUpstreamSid = rec.upstreamSid;
+    }
+    if (method === 'DELETE') {
+      sessionMap.delete(clientSid);
+    }
+  }
+
+  // 对 POST /mcp 在 4MiB 内先缓冲请求体，以便捕获 initialize 元数据及在 404 时无感重放
+  const shouldBuffer = isMcpPath && method === 'POST';
+  let bodyState = { buffered: true, bodyBuf: null, headChunks: null };
+  let initMeta = null;
+
+  if (shouldBuffer) {
+    try {
+      bodyState = await readReplayableBody(req, MAX_REPLAY_BODY_BYTES);
+    } catch (err) {
+      if (err && err.aborted) return;
+      if (!res.headersSent && !res.destroyed) {
+        log(`Client body read error (${method} ${pathname}): ${err && err.message ? err.message : err}`);
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'bad_request' }));
+      }
+      return;
+    }
+    if (bodyState.buffered && !clientSid) {
+      initMeta = parseInitMeta(bodyState.bodyBuf, req.headers);
+    }
+  }
+
+  if (res.destroyed || res.writableEnded) return;
+
+  const canAutoRehydrate =
+    isMcpPath &&
+    Boolean(clientSid) &&
+    (method === 'POST' || method === 'GET') &&
+    (!shouldBuffer || bodyState.buffered) &&
+    hasValidAuth(req);
+
+  const forwardOnce = (upstreamSid, allowRehydrate) => {
+    if (res.destroyed || res.writableEnded) return;
+
+    const upstreamHeaders = { ...req.headers, host: `127.0.0.1:${TARGET_PORT}` };
+    delete upstreamHeaders['accept-encoding'];
+    if (upstreamSid) {
+      upstreamHeaders['mcp-session-id'] = upstreamSid;
+    }
+    if (shouldBuffer && bodyState.buffered && bodyState.bodyBuf) {
+      delete upstreamHeaders['transfer-encoding'];
+      upstreamHeaders['content-length'] = String(bodyState.bodyBuf.length);
+    }
+
+    let activeProxy = null;
+    const onClientClose = () => {
+      if (!res.writableFinished && activeProxy) {
+        activeProxy.destroy();
+      }
+    };
+    res.once('close', onClientClose);
+
+    const proxy = http.request({
+      host: '127.0.0.1',
+      port: TARGET_PORT,
+      path: req.url,
+      method,
+      agent: upstreamAgent,
+      headers: upstreamHeaders
+    }, (pr) => {
+      res.removeListener('close', onClientClose);
+
+      if (pr.statusCode === 404 && allowRehydrate && canAutoRehydrate) {
+        // 丢弃上游 404 响应体以复用连接，随后无感重建底层会话并重放原请求
+        pr.resume();
+        rehydrateSession(clientSid, upstreamSid, req.headers, pathname)
+          .then((newUpstreamSid) => {
+            if (res.destroyed || res.writableEnded) return;
+            forwardOnce(newUpstreamSid, false);
+          })
+          .catch((err) => {
+            log(`会话无感续命失败 (${method} ${pathname}): ${err && err.message ? err.message : err}`);
+            if (!res.headersSent && !res.destroyed) {
+              sendJson(res, 502, {
+                jsonrpc: '2.0',
+                error: { code: -32001, message: 'Session rehydration failed' },
+                id: null
+              });
+            }
+          });
+        return;
+      }
+
+      pipeUpstreamResponse(req, res, pathname, proxy, pr, clientSid, initMeta);
+    });
+    activeProxy = proxy;
+
+    proxy.on('socket', (socket) => {
+      try { socket.setNoDelay(true); } catch {}
+    });
+
+    proxy.on('error', (err) => {
+      res.removeListener('close', onClientClose);
+      if (!res.destroyed) {
+        if (!res.headersSent) {
+          log(`Upstream request error (${method} ${pathname}): ${err.message}`);
+          res.writeHead(502, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'bad_gateway' }));
+        } else if (!res.writableEnded) {
+          log(`Upstream mid-stream error (${method} ${pathname}): ${err.message}`);
+          try { res.destroy(); } catch {}
+        }
+      }
+    });
+
+    if (shouldBuffer) {
+      if (bodyState.buffered) {
+        proxy.end(bodyState.bodyBuf || Buffer.alloc(0));
+      } else {
+        for (const c of bodyState.headChunks) proxy.write(c);
+        req.on('aborted', () => proxy.destroy());
+        req.on('error', () => proxy.destroy());
+        req.pipe(proxy);
+      }
+    } else if (method === 'GET' || method === 'HEAD') {
+      proxy.end();
+    } else {
+      req.on('aborted', () => proxy.destroy());
+      req.on('error', () => proxy.destroy());
+      req.pipe(proxy);
+    }
+  };
+
+  forwardOnce(mappedUpstreamSid, canAutoRehydrate);
 }
 
 const server = http.createServer(async (req, res) => {
@@ -487,7 +856,17 @@ const server = http.createServer(async (req, res) => {
     return res.end();
   }
 
-  proxyToGateway(req, res, p);
+  try {
+    await proxyToGateway(req, res, p);
+  } catch (err) {
+    log(`Proxy error (${req.method} ${p}): ${err && err.message ? err.message : err}`);
+    if (!res.headersSent && !res.destroyed) {
+      return sendJson(res, 502, { error: 'bad_gateway' });
+    }
+    if (!res.writableEnded && !res.destroyed) {
+      try { res.end(); } catch {}
+    }
+  }
 });
 
 server.headersTimeout = 30000;
